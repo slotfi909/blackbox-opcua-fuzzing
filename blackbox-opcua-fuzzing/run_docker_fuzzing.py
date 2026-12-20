@@ -1,17 +1,22 @@
 import argparse
+from collections import deque
 import os
 import random
+import re
 import sys
 from pathlib import Path
 from typing import Union
 
 import docker
-from docker.errors import ImageNotFound
+from docker.errors import BuildError
 
 DEFAULT_DIR = './fuzzing_results'
 BASE_TAG = 'blackbox-fuzzer/baseimage'
 TARGETS = ['node-opc', 'open62541', 'python-opcua', 'dotnet', 'java']
-SETUP_SH = '#!/usr/bin/env bash\n\ntargets/{target}/install.sh\n\nexit 0\n'
+SETUP_SH = '#!/usr/bin/env bash\n\nexec targets/{target}/install.sh\n'
+PROBE_MARKER = '[FUZZ-PROBE]'
+MAX_LOG_LINE = 65536
+MAX_DIAGNOSTIC_LINES = 20
 
 
 class ChangeDirectory:
@@ -41,24 +46,91 @@ def setup_argparse():
 def run_container(target: str, local_path: str):
     client = docker.from_env()
 
-    try:
-        client.images.get(BASE_TAG)
-    except ImageNotFound:
-        print('[INFO] First stage container missing. Building it now ...')
-        client.images.build(path='.', tag=BASE_TAG, dockerfile='Dockerfile.pre')
+    def build(stage, **kwargs):
+        print(f'[INFO] Building {stage} image.')
+        try:
+            _, logs = client.images.build(**kwargs)
+        except BuildError as exception:
+            print_build_logs(exception.build_log)
+            raise
+        print_build_logs(logs)
+
+    build('base', path='.', tag=BASE_TAG, dockerfile='Dockerfile.pre')
 
     unique_tag = f'blackbox-fuzzer/{target}-{random.getrandbits(32)}'
 
-    print('[INFO] Building container.')
-    client.images.build(path='.', tag=unique_tag)
+    build('target', path='.', tag=unique_tag)
 
-    print('[INFO] Start fuzzing.')
-    client.containers.run(
+    container = client.containers.run(
         image=unique_tag,
         volumes={local_path: {'bind': '/tmp/results/', 'mode': 'rw'}},
-        remove=True
+        remove=True,
+        detach=True,
     )
-    print(f'[INFO] Finished fuzzing. Results can be found in {local_path}.')
+    diagnostics = deque(maxlen=MAX_DIAGNOSTIC_LINES)
+    finished = False
+    try:
+        print(f'[INFO] Start fuzzing in container {container.id}. '
+              'Docker logs are available only while the automatically removed container exists.', flush=True)
+        pending = b''
+        dropping = False
+        for chunk in container.logs(stream=True, follow=True, stdout=True, stderr=True):
+            # Process one line at a time and discard oversized lines rather than
+            # retaining unbounded boofuzz output.
+            while chunk:
+                part, separator, chunk = chunk.partition(b'\n')
+                if not dropping:
+                    if len(pending) + len(part) > MAX_LOG_LINE:
+                        pending = b''
+                        dropping = True
+                    else:
+                        pending += part
+                if separator:
+                    if not dropping:
+                        line = redact_credentials(pending.decode('utf-8', errors='replace'))
+                        diagnostics.append(line)
+                        if PROBE_MARKER in line:
+                            print(line, flush=True)
+                    pending = b''
+                    dropping = False
+        if pending and not dropping:
+            line = redact_credentials(pending.decode('utf-8', errors='replace'))
+            diagnostics.append(line)
+            if PROBE_MARKER in line:
+                print(line, flush=True)
+
+        result = container.wait()
+        status = result['StatusCode']
+        finished = True
+        if status != 0:
+            raise RuntimeError(f'Fuzzing container exited with status {status}.')
+        print(f'[INFO] Finished fuzzing. Results can be found in {local_path}.')
+    except BaseException:
+        if diagnostics:
+            print('[ERROR] Recent container output:', file=sys.stderr, flush=True)
+            for line in diagnostics:
+                print(line, file=sys.stderr, flush=True)
+        raise
+    finally:
+        if not finished:
+            try:
+                container.stop()
+            except Exception as exception:
+                print(f'[WARN] Could not stop fuzzing container: {redact_credentials(exception)}',
+                      file=sys.stderr, flush=True)
+
+
+def redact_credentials(text):
+    return re.sub(r'(https?://)[^\s/@]+@', r'\1[redacted]@', str(text))
+
+
+def print_build_logs(logs):
+    for record in logs or ():
+        message = record.get('stream') or record.get('error')
+        if not message and isinstance(record.get('errorDetail'), dict):
+            message = record['errorDetail'].get('message')
+        if message:
+            print(redact_credentials(message), end='' if message.endswith('\n') else '\n')
 
 
 def setup_target(target: str):
@@ -87,7 +159,7 @@ def main():
     try:
         start_fuzzing(arguments.target, str(arguments.path.absolute()))
     except Exception as exception:
-        print(f'[ERROR] Unexpected error. Exiting ...\n\n{exception}\n')
+        print(f'[ERROR] Unexpected error. Exiting ...\n\n{redact_credentials(exception)}\n')
         return 255
 
     return 0
